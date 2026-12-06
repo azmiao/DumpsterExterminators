@@ -34,10 +34,13 @@ local function boot(config)
         print = function(message) game.log[#game.log + 1] = message end,
     }, { __index = _G })
     local world = UObject({ spawned = {}, points = {} })
+    function world:GetFullName() return "World /Game/Maps/Test.Test" end
+    function world:GetAddress() return 0x1020 end
     local makeActor
     local class = UObject({})
     local function point(x)
         return UObject({
+            GetFullName = function() return "Actor " .. x end,
             GetWorld = function() return world end,
             K2_GetActorLocation = function() return { X = x, Y = 0, Z = 0 } end,
             K2_GetActorRotation = function() return { Yaw = 0 } end,
@@ -63,6 +66,7 @@ local function boot(config)
         return actor
     end
     function world:SpawnActor(_, loc)
+        if self.failedSpawnAt == loc.X then return nil end
         local actor = makeActor(loc.X)
         self.state.ExterminatorRef = actor
         self.spawned[#self.spawned + 1] = actor
@@ -120,6 +124,8 @@ game.emit("SetHasArrived_Int", primary)
 game.drain()
 assert(game.world.spawned[2].destroyed and game.world.spawned[3].destroyed and state.ExterminatorRef == primary,
     "failed possession must not leave unusable pawns or change the primary reference")
+assert(game.log[#game.log]:find("patrol_points=3 same_world=3 too_close=1 spawn_failed=0 controller_failed=2", 1, true),
+    "the shortfall must distinguish controller failures from spacing rejections")
 
 local function checkTiers(config, cases)
     local host = boot(config)
@@ -140,11 +146,61 @@ checkTiers("return { PlayerTiers = { [12] = 2, [4] = 3, [8] = 1 } }",
 
 local limited = boot()
 local _, original = limited.round(17)
-limited.world.points = { limited.point(1000), limited.point(2000) }
+local foreign = limited.point(4000)
+foreign.GetWorld = function() return limited.object({ GetAddress = function() return 0x3040 end }) end
+limited.world.points = { limited.point(100), limited.point(1000), limited.point(2000), limited.point(3000), foreign }
+limited.world.failedSpawnAt = 2000
 limited.emit("SetHasArrived_Int", original)
 limited.drain()
-assert(limited.log[#limited.log]:find("requested=4 active=3 players=17", 1, true),
-    "shortfalls must report the requested and actual counts")
+assert(limited.log[#limited.log]:find(
+    "requested=4 active=3 players=17 patrol_points=5 same_world=4 too_close=1 spawn_failed=1 controller_failed=0", 1, true),
+    "the shortfall must distinguish foreign points, spacing rejections and failed actor spawns")
+
+local empty = boot()
+local _, noPoints = empty.round(6)
+empty.emit("SetHasArrived_Int", noPoints)
+empty.drain()
+assert(empty.log[#empty.log]:find("requested=2 active=1 players=6 patrol_points=0 same_world=0", 1, true),
+    "a level without patrol points must report that no point was available")
+
+local mismatch = boot()
+local _, originalPawn = mismatch.round(6)
+local foreignPoint, invalidPoint = mismatch.point(1000), mismatch.point(2000)
+foreignPoint.GetWorld = function()
+    return mismatch.object({ GetFullName = mismatch.world.GetFullName, GetAddress = function() return 0x3040 end })
+end
+invalidPoint.destroyed = true
+mismatch.world.points = { foreignPoint, invalidPoint }
+mismatch.emit("SetHasArrived_Int", originalPawn)
+mismatch.drain()
+local mismatchLog = table.concat(mismatch.log)
+assert(mismatchLog:find('source=primary actor="Actor 0" world="World /Game/Maps/Test.Test" world_addr=0x1020', 1, true)
+    and mismatchLog:find('source=patrol actor="Actor 1000" world="World /Game/Maps/Test.Test" world_addr=0x3040', 1, true)
+    and mismatchLog:find('source=patrol actor="<invalid>" world=<invalid> world_addr=none', 1, true)
+    and mismatchLog:find("requested=2 active=1 players=6 patrol_points=2 same_world=0", 1, true),
+    "equal world names must not allow points with a different native address")
+
+local wrapped = boot()
+local _, wrappedPrimary = wrapped.round(6)
+local sameAddress = wrapped.point(1000)
+sameAddress.GetWorld = function()
+    return wrapped.object({ GetAddress = wrapped.world.GetAddress })
+end
+wrapped.world.points = { sameAddress }
+wrapped.emit("SetHasArrived_Int", wrappedPrimary)
+wrapped.drain()
+assert(wrapped.log[#wrapped.log]:find("requested=2 active=2 players=6", 1, true),
+    "a distinct wrapper for the same native world must allow the extra spawn")
+
+local noWorld = boot()
+local _, noWorldPrimary = noWorld.round(6)
+local noWorldPoint = noWorld.point(1000)
+noWorldPrimary.GetWorld, noWorldPoint.GetWorld = function() return nil end, function() return nil end
+noWorld.world.points = { noWorldPoint }
+noWorld.emit("SetHasArrived_Int", noWorldPrimary)
+noWorld.drain()
+assert(noWorld.log[#noWorld.log]:find("requested=2 active=1 players=6 patrol_points=1 same_world=0", 1, true),
+    "missing worlds must not match each other")
 
 local disabled = boot("return { PlayerTiers = { [6] = 1 } }")
 assert(not disabled.init, "one exterminator leaves the game untouched")
