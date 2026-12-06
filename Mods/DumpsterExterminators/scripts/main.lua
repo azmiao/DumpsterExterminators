@@ -16,8 +16,8 @@ if type(tiers) ~= "table" then
 end
 local enabled = false
 for minimum, total in pairs(tiers) do
-    if not integer(minimum, 2, 250) or not integer(total, 1, 250) then
-        log("Disabled: PlayerTiers needs integer player thresholds (2–250) and totals (1–250).")
+    if not integer(minimum, 1, 250) or not integer(total, 1, 250) then
+        log("Disabled: PlayerTiers needs integer player thresholds (1–250) and totals (1–250).")
         return
     end
     if total > 1 then enabled = true end
@@ -119,8 +119,10 @@ RegisterInitGameStatePostHook(function(context)
     local mode = context:get()
     local state = mode.GameState
     round = nil
-    if not valid(state) or not state:IsA(STATE) or UEHelpers.GetKismetSystemLibrary():IsStandalone(mode) then return end
-    round = { state = state, extra = {} }
+    if not valid(state) or not state:IsA(STATE) then return end
+    local standalone = UEHelpers.GetKismetSystemLibrary():IsStandalone(mode)
+    if standalone and (tiers[1] or 1) == 1 then return end
+    round = { state = state, extra = {}, standalone = standalone }
     if not settlementHooks then
         RegisterHook(STATE .. ":RaccoonsWinThisLevel", cleanup)
         RegisterHook(STATE .. ":RaccoonsLoseThisLevel", cleanup)
@@ -132,7 +134,7 @@ local function addExterminators(current, primary)
     local state = current.state
     if round ~= current or current.finished or not valid(primary) or not valid(state)
             or state.ExterminatorRef ~= primary or state.InBossFight or not valid(state.CageReference) then return end
-    local players = playerCount(state)
+    local players = current.standalone and 1 or playerCount(state)
     local threshold, requested = 0, 1
     for minimum, total in pairs(tiers) do
         if minimum <= players and minimum > threshold then
@@ -227,14 +229,15 @@ local function arrived(context)
 end
 
 local function install()
-    RegisterHook(ARRIVED, arrived)
+    if not valid(StaticFindObject(ARRIVED)) then return false end
+    -- A Blueprint UFunction can be visible before UE has linked its script entry point.
+    local registered, err = pcall(RegisterHook, ARRIVED, arrived)
+    if not registered then
+        log("Arrival hook deferred: %s", err)
+        return false
+    end
     log("Ready: using PlayerTiers")
+    return true
 end
-if valid(StaticFindObject(ARRIVED)) then
-    install()
-else
-    NotifyOnNewObject(EXTERMINATOR, function()
-        install()
-        return true
-    end)
-end
+
+if not install() then NotifyOnNewObject(EXTERMINATOR, install) end
