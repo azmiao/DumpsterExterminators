@@ -229,7 +229,7 @@ local function checkTiers(config, cases, standalone)
     end
 end
 
-checkTiers(nil, { {1, 1}, {5, 1}, {6, 2}, {11, 2}, {12, 3}, {16, 3}, {17, 4}, {21, 4}, {22, 5} })
+checkTiers(nil, { {1, 1}, {5, 1}, {6, 2}, {10, 2}, {11, 3}, {15, 3}, {16, 4}, {20, 4}, {21, 5} })
 checkTiers(nil, { {1, 1} }, true)
 local customFirstTiers = "return { PlayerTiers = { [1] = 2, [6] = 3, [12] = 4 } }"
 checkTiers(customFirstTiers, { {1, 2}, {5, 2}, {6, 3}, {11, 3}, {12, 4} })
