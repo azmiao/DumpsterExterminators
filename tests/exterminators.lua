@@ -3,7 +3,7 @@ local function ref(value)
 end
 
 local function boot(config)
-    local game = { events = {}, pending = {}, log = {} }
+    local game = { events = {}, pending = {}, delayed = {}, log = {} }
     local stateClass = "/Game/BP/BP_GameState.BP_GameState_C"
     game.emit = function(name, object) game.events[name](ref(object)) end
     game.drain = function()
@@ -31,50 +31,66 @@ local function boot(config)
         RegisterInitGameStatePostHook = function(fn) game.init = fn end,
         RegisterHook = function(path, fn) game.events[path:match(":([^:]+)$")] = fn end,
         ExecuteInGameThread = function(fn) game.pending[#game.pending + 1] = fn end,
+        ExecuteInGameThreadWithDelay = function(delay, fn) game.delayed[delay] = fn end,
         print = function(message) game.log[#game.log + 1] = message end,
     }, { __index = _G })
-    local world = UObject({ spawned = {}, points = {} })
+    local world = UObject({ spawned = {}, points = {}, projected = {} })
     function world:GetFullName() return "World /Game/Maps/Test.Test" end
     function world:GetAddress() return 0x1020 end
     local makeActor
     local class = UObject({})
-    local function point(x)
+    local function point(x, z)
         return UObject({
             GetFullName = function() return "Actor " .. x end,
             GetWorld = function() return world end,
-            K2_GetActorLocation = function() return { X = x, Y = 0, Z = 0 } end,
-            K2_GetActorRotation = function() return { Yaw = 0 } end,
+            K2_GetActorLocation = function() return { X = x, Y = 0, Z = z or 0 } end,
+            K2_GetActorRotation = function() return { Pitch = 30, Yaw = 45, Roll = -20 } end,
         })
     end
-    makeActor = function(x)
-        local actor = point(x)
+    makeActor = function(x, z)
+        local actor = point(x, z)
+        actor.Arrived = false
+        actor.CapsuleComponent = { GetScaledCapsuleHalfHeight = function() return 88 end }
+        actor.CharacterMovement = UObject({
+            MovementMode = 1,
+            GetMaxSpeed = function() return 420 end,
+            SetMovementMode = function(self, mode) self.MovementMode = mode end,
+        })
+        actor.GetVelocity = function(self) return { X = self.speed or 0, Y = 0, Z = 0 } end
         actor.GetClass = function() return class end
         actor.K2_DestroyActor = function(self) self.destroyed = true end
         actor.SpawnDefaultController = function(self)
             if not world.noController then
                 self.Controller = UObject({
-                    SetHasArrivedAI_Int = function(controller) controller.active = true end,
+                    SetHasArrivedAI_Int = function(controller)
+                        controller.active = self.Arrived and self.active
+                        controller.arrivalMode = self.CharacterMovement.MovementMode
+                    end,
+                    GetMoveStatus = function(controller) return controller.moveStatus or 1 end,
                     K2_DestroyActor = actor.K2_DestroyActor,
                 })
             end
         end
         actor.SetReplicates = function(self, enabled) self.replicates = enabled end
+        actor.SetReplicateMovement = function(self, enabled) self.replicatesMovement = enabled end
         actor.SetHasArrived_Int = function(self)
-            self.active = true
+            self.active = self.Arrived
             game.emit("SetHasArrived_Int", self)
         end
         return actor
     end
-    function world:SpawnActor(_, loc)
+    function world:SpawnActor(_, loc, rotation)
         if self.failedSpawnAt == loc.X then return nil end
-        local actor = makeActor(loc.X)
+        local actor = makeActor(loc.X, loc.Z)
+        actor.CharacterMovement.MovementMode = self.spawnMode or 1
+        actor.K2_GetActorRotation = function() return rotation end
         self.state.ExterminatorRef = actor
         self.spawned[#self.spawned + 1] = actor
         return actor
     end
     game.round = function(count, standalone)
         local state = game.newRound(count, standalone)
-        local primary = makeActor(0)
+        local primary = makeActor(0, 90)
         state.CageReference = UObject({})
         state.ExterminatorRef = primary
         world.state = state
@@ -82,7 +98,20 @@ local function boot(config)
     end
     game.world = world
     game.point = point
-    env.StaticFindObject = function() return class end
+    local nav = UObject({
+        K2_ProjectPointToNavigation = function(_, _, location, out, _, _, extent)
+            local projected = world.projected[location.X] or { X = location.X, Z = 0 }
+            if math.abs(location.X - projected.X) > extent.X or math.abs(location.Z - projected.Z) > extent.Z then
+                return false
+            end
+            out.X, out.Y, out.Z = projected.X, location.Y, projected.Z
+            return true
+        end,
+    })
+    env.StaticFindObject = function(path)
+        if path == "/Script/NavigationSystem.Default__NavigationSystemV1" then return not world.noNavigation and nav or nil end
+        return class
+    end
     env.FindAllOf = function() return world.points end
     assert(loadfile("Mods/DumpsterExterminators/scripts/main.lua", "t", env))()
     return game
@@ -106,11 +135,62 @@ game.emit("SetHasArrived_Int", primary)
 game.drain()
 local extra = assert(game.world.spawned[1])
 assert(#game.world.spawned == 1 and extra:K2_GetActorLocation().X == 1000, "spawn exactly one extra at a clear point")
-assert(extra.replicates and extra.active and extra.Controller.active, "spawned pawn and controller must be activated")
+assert(extra.replicates and extra.replicatesMovement and extra.Arrived and extra.Controller.active,
+    "the extra must be marked arrived before the pawn and controller arrival events")
 assert(state.ExterminatorRef == primary, "the game's singleton reference must continue pointing to the original")
+primary:SpawnDefaultController()
+primary.speed, primary.Controller.moveStatus = 300, 3
+game.delayed[5000]()
+local movementLog = table.concat(game.log)
+assert(movementLog:find('role=primary actor="Actor 0" pos=(0.0,0.0,90.0) velocity=(300.0,0.0,0.0) movement_mode=1 max_speed=420 path_status=3', 1, true)
+    and movementLog:find('role=extra actor="Actor 1000" pos=(1000.0,0.0,90.0) velocity=(0.0,0.0,0.0) movement_mode=1 max_speed=420 path_status=1', 1, true),
+    "movement diagnostic distinguishes a moving original from a stationary extra")
 game.emit("RaccoonsLoseThisLevel", state)
 assert(extra.destroyed and extra.Controller.destroyed and not primary.destroyed,
     "settlement destroys the extra exterminator and its controller, not the original")
+game.delayed[15000]()
+assert(table.concat(game.log) == movementLog, "a delayed sample must not inspect actors after settlement")
+
+local function checkArrivalMode(primaryMode, spawnMode, expected)
+    local host = boot()
+    local _, primary = host.round(6)
+    primary.CharacterMovement.MovementMode = primaryMode
+    host.world.spawnMode = spawnMode
+    host.world.points = { host.point(1000) }
+    host.emit("SetHasArrived_Int", primary)
+    host.drain()
+    local extra = assert(host.world.spawned[1])
+    assert(extra.Controller.arrivalMode == expected and primary.CharacterMovement.MovementMode == primaryMode,
+        "AI startup must restore a disabled extra to the original's ground mode without changing the original")
+end
+checkArrivalMode(1, 0, 1)
+checkArrivalMode(2, 0, 2)
+checkArrivalMode(1, 3, 3)
+checkArrivalMode(3, 0, 0)
+
+local elevated = boot()
+local _, elevatedPrimary = elevated.round(12)
+elevated.world.points = { elevated.point(1000, 450), elevated.point(650, 120), elevated.point(1900, 300) }
+elevated.world.projected[650] = { X = 570, Z = 0 }
+elevated.world.projected[1900] = { X = 1850, Z = 35 }
+elevated.emit("SetHasArrived_Int", elevatedPrimary)
+elevated.drain()
+local grounded = assert(elevated.world.spawned[1])
+local groundedLocation, groundedRotation = grounded:K2_GetActorLocation(), grounded:K2_GetActorRotation()
+assert(#elevated.world.spawned == 1 and groundedLocation.X == 1850 and groundedLocation.Z == 125
+    and groundedRotation.Pitch == 0 and groundedRotation.Yaw == 45 and groundedRotation.Roll == 0,
+    "spawn upright at the projected surface plus capsule height, not at the elevated marker")
+assert(elevated.log[#elevated.log]:find("too_close=1 spawn_failed=0 controller_failed=0 nav_failed=1", 1, true),
+    "reject off-mesh points and check spacing after projection, even if fewer actors can spawn")
+
+local noNav = boot()
+local _, noNavPrimary = noNav.round(6)
+noNav.world.noNavigation = true
+noNav.world.points = { noNav.point(1000, 300) }
+noNav.emit("SetHasArrived_Int", noNavPrimary)
+noNav.drain()
+assert(#noNav.world.spawned == 0 and noNav.log[#noNav.log]:find("nav_failed=1", 1, true),
+    "without navigation, never fall back to spawning at the raw marker")
 
 state, primary = game.round(6)
 game.emit("SetHasArrived_Int", primary)
