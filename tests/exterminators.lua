@@ -2,8 +2,8 @@ local function ref(value)
     return { get = function() return value end }
 end
 
-local function boot(config)
-    local game = { events = {}, pending = {}, delayed = {}, log = {} }
+local function boot(config, arrivalState)
+    local game = { events = {}, pending = {}, delayed = {}, log = {}, arrivalState = arrivalState or "ready" }
     local stateClass = "/Game/BP/BP_GameState.BP_GameState_C"
     game.emit = function(name, object) game.events[name](ref(object)) end
     game.drain = function()
@@ -29,7 +29,15 @@ local function boot(config)
             end }
         end,
         RegisterInitGameStatePostHook = function(fn) game.init = fn end,
-        RegisterHook = function(path, fn) game.events[path:match(":([^:]+)$")] = fn end,
+        RegisterHook = function(path, fn)
+            local name = path:match(":([^:]+)$")
+            if name == "SetHasArrived_Int" then
+                if game.arrivalState ~= "ready" then error("UFunction::Func: 0x0") end
+                assert(not game.events[name], "arrival hook must be installed only once")
+            end
+            game.events[name] = fn
+        end,
+        NotifyOnNewObject = function(_, fn) game.onNewExterminator = fn end,
         ExecuteInGameThread = function(fn) game.pending[#game.pending + 1] = fn end,
         ExecuteInGameThreadWithDelay = function(delay, fn) game.delayed[delay] = fn end,
         print = function(message) game.log[#game.log + 1] = message end,
@@ -110,6 +118,7 @@ local function boot(config)
     })
     env.StaticFindObject = function(path)
         if path == "/Script/NavigationSystem.Default__NavigationSystemV1" then return not world.noNavigation and nav or nil end
+        if path:match(":SetHasArrived_Int$") and game.arrivalState == "missing" then return nil end
         return class
     end
     env.FindAllOf = function() return world.points end
@@ -207,20 +216,37 @@ assert(game.world.spawned[2].destroyed and game.world.spawned[3].destroyed and s
 assert(game.log[#game.log]:find("patrol_points=3 same_world=3 too_close=1 spawn_failed=0 controller_failed=2", 1, true),
     "the shortfall must distinguish controller failures from spacing rejections")
 
-local function checkTiers(config, cases)
+local function checkTiers(config, cases, standalone)
     local host = boot(config)
     host.world.points = { host.point(1000), host.point(2000), host.point(3000), host.point(4000) }
     for _, case in ipairs(cases) do
         local players, total = case[1], case[2]
         host.world.spawned = {}
-        local _, original = host.round(players)
+        local _, original = host.round(players, standalone)
         host.emit("SetHasArrived_Int", original)
         host.drain()
         assert(#host.world.spawned + 1 == total, ("expected %d exterminators at %d players"):format(total, players))
     end
 end
 
-checkTiers(nil, { {5, 1}, {6, 2}, {11, 2}, {12, 3}, {16, 3}, {17, 4}, {21, 4}, {22, 5} })
+checkTiers(nil, { {1, 1}, {5, 1}, {6, 2}, {11, 2}, {12, 3}, {16, 3}, {17, 4}, {21, 4}, {22, 5} })
+checkTiers(nil, { {1, 1} }, true)
+local customFirstTiers = "return { PlayerTiers = { [1] = 2, [6] = 3, [12] = 4 } }"
+checkTiers(customFirstTiers, { {1, 2}, {5, 2}, {6, 3}, {11, 3}, {12, 4} })
+checkTiers(customFirstTiers, { {1, 2} }, true)
+for _, initialState in ipairs({ "missing", "unlinked" }) do
+    local host = boot(customFirstTiers, initialState)
+    local _, original = host.round(1)
+    host.world.points = { host.point(1000) }
+    assert(not host.events.SetHasArrived_Int and host.onNewExterminator() == false,
+        "an unready Blueprint must not abort startup or consume the instance notification")
+    host.arrivalState = "ready"
+    assert(host.onNewExterminator() == true, "a ready Blueprint installs the hook and consumes the notification")
+    host.emit("SetHasArrived_Int", original)
+    host.drain()
+    assert(host.log[#host.log]:find("requested=2 active=2 players=1", 1, true),
+        "deferred hook must still spawn the second exterminator in a one-player lobby")
+end
 checkTiers("return { PlayerTiers = { [12] = 2, [4] = 3, [8] = 1 } }",
     { {3, 1}, {4, 3}, {7, 3}, {8, 1}, {11, 1}, {12, 2}, {250, 2} })
 
