@@ -36,6 +36,16 @@ local function valid(object)
     return object ~= nil and object:IsValid()
 end
 
+local function logWorld(source, actor, world)
+    local actorName = valid(actor) and actor:GetFullName() or "<invalid>"
+    if valid(world) then
+        log("EXTERMINATOR_WORLD source=%s actor=%q world=%q world_addr=0x%X",
+            source, actorName, world:GetFullName(), world:GetAddress())
+    else
+        log("EXTERMINATOR_WORLD source=%s actor=%q world=<invalid> world_addr=none", source, actorName)
+    end
+end
+
 local function playerCount(state)
     local count = 0
     for i = 1, #state.PlayerArray do
@@ -93,12 +103,17 @@ local function addExterminators(current, primary)
     current.started = true
 
     local world = primary:GetWorld()
+    -- UE4SS may wrap the same UWorld in distinct Lua objects.
+    local worldAddress = valid(world) and world:GetAddress()
     local points = FindAllOf("BP_AIPatrolPoints_C") or {}
     local used = { primary:K2_GetActorLocation() }
     local class = primary:GetClass()
+    local sameWorld, tooClose, spawnFailed, controllerFailed = 0, 0, 0, 0
     for _, point in ipairs(points) do
         if #current.extra >= requested - 1 then break end
-        if valid(point) and point:GetWorld() == world then
+        local pointWorld = valid(point) and point:GetWorld() or nil
+        if worldAddress and valid(pointWorld) and pointWorld:GetAddress() == worldAddress then
+            sameWorld = sameWorld + 1
             local location = point:K2_GetActorLocation()
             local clear = true
             for _, origin in ipairs(used) do
@@ -119,14 +134,31 @@ local function addExterminators(current, primary)
                         current.extra[#current.extra + 1] = actor
                         used[#used + 1] = location
                     else
+                        controllerFailed = controllerFailed + 1
                         actor:K2_DestroyActor()
                     end
+                else
+                    spawnFailed = spawnFailed + 1
                 end
                 if state.ExterminatorRef ~= primary then state.ExterminatorRef = primary end
+            else
+                tooClose = tooClose + 1
             end
         end
     end
-    log("EXTERMINATORS requested=%d active=%d players=%d", requested, #current.extra + 1, players)
+    local active = #current.extra + 1
+    if active < requested then
+        if sameWorld == 0 then
+            logWorld("primary", primary, world)
+            for _, point in ipairs(points) do
+                logWorld("patrol", point, valid(point) and point:GetWorld() or nil)
+            end
+        end
+        log("EXTERMINATORS requested=%d active=%d players=%d patrol_points=%d same_world=%d too_close=%d spawn_failed=%d controller_failed=%d",
+            requested, active, players, #points, sameWorld, tooClose, spawnFailed, controllerFailed)
+    else
+        log("EXTERMINATORS requested=%d active=%d players=%d", requested, active, players)
+    end
 end
 
 local function arrived(context)
