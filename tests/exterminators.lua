@@ -85,13 +85,13 @@ local function boot(config)
 end
 
 local game = boot()
-local state, primary = game.round(5)
+local state, primary = game.round(6)
 game.world.points = { game.point(50), game.point(1000), game.point(2000) }
-state.PlayerArray[5].bOnlySpectator = true
+state.PlayerArray[6].bOnlySpectator = true
 game.emit("SetHasArrived_Int", primary)
 game.drain()
-assert(#game.world.spawned == 0, "a spectator must not trigger the five-player rule")
-state.PlayerArray[5].bOnlySpectator = false
+assert(#game.world.spawned == 0, "a spectator must not trigger the six-player rule")
+state.PlayerArray[6].bOnlySpectator = false
 state.InBossFight = true
 game.emit("SetHasArrived_Int", primary)
 game.drain()
@@ -114,15 +114,40 @@ game.round(6, true)
 game.drain()
 assert(#game.world.spawned == 1, "pending spawns from an old world must not run after travel")
 
-state, primary = game.round(5)
+state, primary = game.round(6)
 game.world.noController = true
 game.emit("SetHasArrived_Int", primary)
 game.drain()
 assert(game.world.spawned[2].destroyed and game.world.spawned[3].destroyed and state.ExterminatorRef == primary,
     "failed possession must not leave unusable pawns or change the primary reference")
 
-local disabled = boot("return { MinPlayers = 5, ExterminatorCount = 1 }")
+local function checkTiers(config, cases)
+    local host = boot(config)
+    host.world.points = { host.point(1000), host.point(2000), host.point(3000), host.point(4000) }
+    for _, case in ipairs(cases) do
+        local players, total = case[1], case[2]
+        host.world.spawned = {}
+        local _, original = host.round(players)
+        host.emit("SetHasArrived_Int", original)
+        host.drain()
+        assert(#host.world.spawned + 1 == total, ("expected %d exterminators at %d players"):format(total, players))
+    end
+end
+
+checkTiers(nil, { {5, 1}, {6, 2}, {11, 2}, {12, 3}, {16, 3}, {17, 4}, {21, 4}, {22, 5} })
+checkTiers("return { PlayerTiers = { [12] = 2, [4] = 3, [8] = 1 } }",
+    { {3, 1}, {4, 3}, {7, 3}, {8, 1}, {11, 1}, {12, 2}, {250, 2} })
+
+local limited = boot()
+local _, original = limited.round(17)
+limited.world.points = { limited.point(1000), limited.point(2000) }
+limited.emit("SetHasArrived_Int", original)
+limited.drain()
+assert(limited.log[#limited.log]:find("requested=4 active=3 players=17", 1, true),
+    "shortfalls must report the requested and actual counts")
+
+local disabled = boot("return { PlayerTiers = { [6] = 1 } }")
 assert(not disabled.init, "one exterminator leaves the game untouched")
-local invalid = boot("return { MinPlayers = 5, ExterminatorCount = 2.5 }")
+local invalid = boot("return { PlayerTiers = { [6] = 2.5 } }")
 assert(not invalid.init and invalid.log[1]:find("Disabled", 1, true), "fractional counts are rejected")
 print("Exterminator spawning, authority, failure and cleanup: PASS")
