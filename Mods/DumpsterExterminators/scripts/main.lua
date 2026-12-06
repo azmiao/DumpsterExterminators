@@ -29,7 +29,10 @@ local UEHelpers = require("UEHelpers")
 local EXTERMINATOR = "/Game/BP/Characters/BP_Exterminator.BP_Exterminator_C"
 local STATE = "/Game/BP/BP_GameState.BP_GameState_C"
 local ARRIVED = EXTERMINATOR .. ":SetHasArrived_Int"
+local NAVIGATION = "/Script/NavigationSystem.Default__NavigationSystemV1"
+local NAV_QUERY_EXTENT = { X = 100, Y = 100, Z = 400 }
 local MIN_DISTANCE_SQ = 600 ^ 2
+local MOVE_NONE, MOVE_WALKING, MOVE_NAV_WALKING = 0, 1, 2 -- EMovementMode
 local round
 
 local function valid(object)
@@ -46,6 +49,38 @@ local function logWorld(source, actor, world)
     end
 end
 
+local function initializeMovement(actor, primary)
+    local movement, originalMovement = actor.CharacterMovement, primary.CharacterMovement
+    if not valid(movement) or movement.MovementMode ~= MOVE_NONE or not valid(originalMovement) then return end
+    local mode = originalMovement.MovementMode
+    if mode == MOVE_WALKING or mode == MOVE_NAV_WALKING then
+        movement:SetMovementMode(mode, 0)
+        log("EXTERMINATOR_MOVE_INIT actor=%q mode=%d", actor:GetFullName(), mode)
+    end
+end
+
+local function logMovement(sample, role, actor)
+    if not valid(actor) then
+        log("EXTERMINATOR_MOVE sample_ms=%d role=%s actor=<invalid>", sample, role)
+        return
+    end
+    local location, velocity = actor:K2_GetActorLocation(), actor:GetVelocity()
+    local movement, controller = actor.CharacterMovement, actor.Controller
+    log("EXTERMINATOR_MOVE sample_ms=%d role=%s actor=%q pos=(%.1f,%.1f,%.1f) velocity=(%.1f,%.1f,%.1f) movement_mode=%s max_speed=%s path_status=%s",
+        sample, role, actor:GetFullName(), location.X, location.Y, location.Z, velocity.X, velocity.Y, velocity.Z,
+        tostring(valid(movement) and movement.MovementMode or "none"),
+        tostring(valid(movement) and movement:GetMaxSpeed() or "none"),
+        tostring(valid(controller) and controller:GetMoveStatus() or "none"))
+end
+
+local function sampleMovement(current, primary, delay)
+    ExecuteInGameThreadWithDelay(delay, function()
+        if round ~= current or current.finished then return end
+        logMovement(delay, "primary", primary)
+        for _, actor in ipairs(current.extra) do logMovement(delay, "extra", actor) end
+    end)
+end
+
 local function playerCount(state)
     local count = 0
     for i = 1, #state.PlayerArray do
@@ -57,8 +92,13 @@ local function playerCount(state)
     return count
 end
 
-local function distanceSq(a, b)
-    return (a.X - b.X)^2 + (a.Y - b.Y)^2 + (a.Z - b.Z)^2
+local function clearPosition(location, used)
+    for _, origin in ipairs(used) do
+        if (location.X - origin.X)^2 + (location.Y - origin.Y)^2 + (location.Z - origin.Z)^2 < MIN_DISTANCE_SQ then
+            return false
+        end
+    end
+    return true
 end
 
 local function cleanup(context)
@@ -108,45 +148,58 @@ local function addExterminators(current, primary)
     local points = FindAllOf("BP_AIPatrolPoints_C") or {}
     local used = { primary:K2_GetActorLocation() }
     local class = primary:GetClass()
-    local sameWorld, tooClose, spawnFailed, controllerFailed = 0, 0, 0, 0
+    local nav = StaticFindObject(NAVIGATION)
+    local hasNavigation = valid(nav)
+    local centerOffset = primary.CapsuleComponent:GetScaledCapsuleHalfHeight() + 2
+    local projected = {}
+    local sameWorld, tooClose, spawnFailed, controllerFailed, navFailed = 0, 0, 0, 0, 0
     for _, point in ipairs(points) do
         if #current.extra >= requested - 1 then break end
         local pointWorld = valid(point) and point:GetWorld() or nil
         if worldAddress and valid(pointWorld) and pointWorld:GetAddress() == worldAddress then
             sameWorld = sameWorld + 1
-            local location = point:K2_GetActorLocation()
-            local clear = true
-            for _, origin in ipairs(used) do
-                if distanceSq(location, origin) < MIN_DISTANCE_SQ then clear = false; break end
-            end
-            if clear then
-                -- The pawn's BeginPlay/possession can replace the game's single primary reference.
-                local rotation = point:K2_GetActorRotation()
-                local actor = world:SpawnActor(class, { X = location.X, Y = location.Y, Z = location.Z },
-                    { Pitch = rotation.Pitch, Yaw = rotation.Yaw, Roll = rotation.Roll })
-                if state.ExterminatorRef ~= primary then state.ExterminatorRef = primary end
-                if valid(actor) then
-                    if not valid(actor.Controller) then actor:SpawnDefaultController() end
-                    if valid(actor.Controller) then
-                        actor:SetReplicates(true)
-                        actor:SetHasArrived_Int()
-                        actor.Controller:SetHasArrivedAI_Int()
-                        current.extra[#current.extra + 1] = actor
-                        used[#used + 1] = location
-                    else
-                        controllerFailed = controllerFailed + 1
-                        actor:K2_DestroyActor()
-                    end
-                else
-                    spawnFailed = spawnFailed + 1
-                end
-                if state.ExterminatorRef ~= primary then state.ExterminatorRef = primary end
+            if not hasNavigation
+                    or not nav:K2_ProjectPointToNavigation(state, point:K2_GetActorLocation(), projected, nil, nil, NAV_QUERY_EXTENT) then
+                navFailed = navFailed + 1
             else
-                tooClose = tooClose + 1
+                -- The navigation surface is at foot level, but the spawn origin is the capsule center.
+                local location = { X = projected.X, Y = projected.Y, Z = projected.Z + centerOffset }
+                if not clearPosition(location, used) then
+                    tooClose = tooClose + 1
+                else
+                    -- The pawn's BeginPlay/possession can replace the game's single primary reference.
+                    local rotation = point:K2_GetActorRotation()
+                    local actor = world:SpawnActor(class, location, { Pitch = 0, Yaw = rotation.Yaw, Roll = 0 })
+                    if state.ExterminatorRef ~= primary then state.ExterminatorRef = primary end
+                    if valid(actor) then
+                        if not valid(actor.Controller) then actor:SpawnDefaultController() end
+                        if valid(actor.Controller) then
+                            actor:SetReplicates(true)
+                            actor:SetReplicateMovement(true)
+                            -- Vanilla GameState sets this before the arrival events; stun checks it.
+                            actor.Arrived = true
+                            actor:SetHasArrived_Int()
+                            initializeMovement(actor, primary)
+                            actor.Controller:SetHasArrivedAI_Int()
+                            current.extra[#current.extra + 1] = actor
+                            used[#used + 1] = actor:K2_GetActorLocation()
+                        else
+                            controllerFailed = controllerFailed + 1
+                            actor:K2_DestroyActor()
+                        end
+                    else
+                        spawnFailed = spawnFailed + 1
+                    end
+                    if state.ExterminatorRef ~= primary then state.ExterminatorRef = primary end
+                end
             end
         end
     end
     local active = #current.extra + 1
+    if active > 1 then
+        sampleMovement(current, primary, 5000)
+        sampleMovement(current, primary, 15000)
+    end
     if active < requested then
         if sameWorld == 0 then
             logWorld("primary", primary, world)
@@ -154,8 +207,8 @@ local function addExterminators(current, primary)
                 logWorld("patrol", point, valid(point) and point:GetWorld() or nil)
             end
         end
-        log("EXTERMINATORS requested=%d active=%d players=%d patrol_points=%d same_world=%d too_close=%d spawn_failed=%d controller_failed=%d",
-            requested, active, players, #points, sameWorld, tooClose, spawnFailed, controllerFailed)
+        log("EXTERMINATORS requested=%d active=%d players=%d patrol_points=%d same_world=%d too_close=%d spawn_failed=%d controller_failed=%d nav_failed=%d",
+            requested, active, players, #points, sameWorld, tooClose, spawnFailed, controllerFailed, navFailed)
     else
         log("EXTERMINATORS requested=%d active=%d players=%d", requested, active, players)
     end
