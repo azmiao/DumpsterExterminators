@@ -9,12 +9,21 @@ if loadConfig then ok, config = pcall(loadConfig) end
 local function integer(value, low, high)
     return type(value) == "number" and value % 1 == 0 and value >= low and value <= high
 end
-if not ok or type(config) ~= "table" or not integer(config.MinPlayers, 2, 250)
-        or not integer(config.ExterminatorCount, 1, 4) then
-    log("Disabled: expected MinPlayers (2–250) and ExterminatorCount (1–4) in config.lua.")
+local tiers = ok and type(config) == "table" and config.PlayerTiers
+if type(tiers) ~= "table" then
+    log("Disabled: expected PlayerTiers = { [minimum players] = total exterminators } in config.lua.")
     return
 end
-if config.ExterminatorCount == 1 then return end
+local enabled = false
+for minimum, total in pairs(tiers) do
+    if not integer(minimum, 2, 250) or not integer(total, 1, 250) then
+        log("Disabled: PlayerTiers needs integer player thresholds (2–250) and totals (1–250).")
+        return
+    end
+    if total > 1 then enabled = true end
+end
+if not enabled then return end
+config = nil
 
 local UEHelpers = require("UEHelpers")
 local EXTERMINATOR = "/Game/BP/Characters/BP_Exterminator.BP_Exterminator_C"
@@ -72,8 +81,15 @@ end)
 local function addExterminators(current, primary)
     local state = current.state
     if round ~= current or current.finished or not valid(primary) or not valid(state)
-            or state.ExterminatorRef ~= primary or state.InBossFight or not valid(state.CageReference)
-            or playerCount(state) < config.MinPlayers then return end
+            or state.ExterminatorRef ~= primary or state.InBossFight or not valid(state.CageReference) then return end
+    local players = playerCount(state)
+    local threshold, requested = 0, 1
+    for minimum, total in pairs(tiers) do
+        if minimum <= players and minimum > threshold then
+            threshold, requested = minimum, total
+        end
+    end
+    if requested == 1 then return end
     current.started = true
 
     local world = primary:GetWorld()
@@ -81,7 +97,7 @@ local function addExterminators(current, primary)
     local used = { primary:K2_GetActorLocation() }
     local class = primary:GetClass()
     for _, point in ipairs(points) do
-        if #current.extra >= config.ExterminatorCount - 1 then break end
+        if #current.extra >= requested - 1 then break end
         if valid(point) and point:GetWorld() == world then
             local location = point:K2_GetActorLocation()
             local clear = true
@@ -110,7 +126,7 @@ local function addExterminators(current, primary)
             end
         end
     end
-    log("EXTERMINATORS requested=%d active=%d", config.ExterminatorCount, #current.extra + 1)
+    log("EXTERMINATORS requested=%d active=%d players=%d", requested, #current.extra + 1, players)
 end
 
 local function arrived(context)
@@ -127,7 +143,7 @@ end
 
 local function install()
     RegisterHook(ARRIVED, arrived)
-    log("Ready: ExterminatorCount=%d, MinPlayers=%d", config.ExterminatorCount, config.MinPlayers)
+    log("Ready: using PlayerTiers")
 end
 if valid(StaticFindObject(ARRIVED)) then
     install()
