@@ -127,12 +127,12 @@ local function boot(config, arrivalState)
 end
 
 local game = boot()
-local state, primary = game.round(6)
+local state, primary = game.round(7)
 game.world.points = { game.point(50), game.point(1000), game.point(2000) }
 state.PlayerArray[6].bOnlySpectator = true
 game.emit("SetHasArrived_Int", primary)
 game.drain()
-assert(#game.world.spawned == 0, "a spectator must not trigger the six-player rule")
+assert(#game.world.spawned == 0, "a spectator must not trigger the seven-player rule")
 state.PlayerArray[6].bOnlySpectator = false
 state.InBossFight = true
 game.emit("SetHasArrived_Int", primary)
@@ -162,7 +162,7 @@ assert(table.concat(game.log) == movementLog, "a delayed sample must not inspect
 
 local function checkArrivalMode(primaryMode, spawnMode, expected)
     local host = boot()
-    local _, primary = host.round(6)
+    local _, primary = host.round(7)
     primary.CharacterMovement.MovementMode = primaryMode
     host.world.spawnMode = spawnMode
     host.world.points = { host.point(1000) }
@@ -177,7 +177,7 @@ checkArrivalMode(2, 0, 2)
 checkArrivalMode(1, 3, 3)
 checkArrivalMode(3, 0, 0)
 
-local elevated = boot()
+local elevated = boot("return { PlayerTiers = { [12] = 3 } }")
 local _, elevatedPrimary = elevated.round(12)
 elevated.world.points = { elevated.point(1000, 450), elevated.point(650, 120), elevated.point(1900, 300) }
 elevated.world.projected[650] = { X = 570, Z = 0 }
@@ -193,7 +193,7 @@ assert(elevated.log[#elevated.log]:find("too_close=1 spawn_failed=0 controller_f
     "reject off-mesh points and check spacing after projection, even if fewer actors can spawn")
 
 local noNav = boot()
-local _, noNavPrimary = noNav.round(6)
+local _, noNavPrimary = noNav.round(7)
 noNav.world.noNavigation = true
 noNav.world.points = { noNav.point(1000, 300) }
 noNav.emit("SetHasArrived_Int", noNavPrimary)
@@ -201,13 +201,13 @@ noNav.drain()
 assert(#noNav.world.spawned == 0 and noNav.log[#noNav.log]:find("nav_failed=1", 1, true),
     "without navigation, never fall back to spawning at the raw marker")
 
-state, primary = game.round(6)
+state, primary = game.round(7)
 game.emit("SetHasArrived_Int", primary)
-game.round(6, true)
+game.round(7, true)
 game.drain()
 assert(#game.world.spawned == 1, "pending spawns from an old world must not run after travel")
 
-state, primary = game.round(6)
+state, primary = game.round(7)
 game.world.noController = true
 game.emit("SetHasArrived_Int", primary)
 game.drain()
@@ -229,7 +229,7 @@ local function checkTiers(config, cases, standalone)
     end
 end
 
-checkTiers(nil, { {1, 1}, {5, 1}, {6, 2}, {10, 2}, {11, 3}, {15, 3}, {16, 4}, {20, 4}, {21, 5} })
+checkTiers(nil, { {1, 1}, {6, 1}, {7, 2}, {11, 2}, {16, 2}, {250, 2} })
 checkTiers(nil, { {1, 1} }, true)
 local customFirstTiers = "return { PlayerTiers = { [1] = 2, [6] = 3, [12] = 4 } }"
 checkTiers(customFirstTiers, { {1, 2}, {5, 2}, {6, 3}, {11, 3}, {12, 4} })
@@ -250,7 +250,7 @@ end
 checkTiers("return { PlayerTiers = { [12] = 2, [4] = 3, [8] = 1 } }",
     { {3, 1}, {4, 3}, {7, 3}, {8, 1}, {11, 1}, {12, 2}, {250, 2} })
 
-local limited = boot()
+local limited = boot(customFirstTiers)
 local _, original = limited.round(17)
 local foreign = limited.point(4000)
 foreign.GetWorld = function() return limited.object({ GetAddress = function() return 0x3040 end }) end
@@ -263,14 +263,14 @@ assert(limited.log[#limited.log]:find(
     "the shortfall must distinguish foreign points, spacing rejections and failed actor spawns")
 
 local empty = boot()
-local _, noPoints = empty.round(6)
+local _, noPoints = empty.round(7)
 empty.emit("SetHasArrived_Int", noPoints)
 empty.drain()
-assert(empty.log[#empty.log]:find("requested=2 active=1 players=6 patrol_points=0 same_world=0", 1, true),
+assert(empty.log[#empty.log]:find("requested=2 active=1 players=7 patrol_points=0 same_world=0", 1, true),
     "a level without patrol points must report that no point was available")
 
 local mismatch = boot()
-local _, originalPawn = mismatch.round(6)
+local _, originalPawn = mismatch.round(7)
 local foreignPoint, invalidPoint = mismatch.point(1000), mismatch.point(2000)
 foreignPoint.GetWorld = function()
     return mismatch.object({ GetFullName = mismatch.world.GetFullName, GetAddress = function() return 0x3040 end })
@@ -283,11 +283,11 @@ local mismatchLog = table.concat(mismatch.log)
 assert(mismatchLog:find('source=primary actor="Actor 0" world="World /Game/Maps/Test.Test" world_addr=0x1020', 1, true)
     and mismatchLog:find('source=patrol actor="Actor 1000" world="World /Game/Maps/Test.Test" world_addr=0x3040', 1, true)
     and mismatchLog:find('source=patrol actor="<invalid>" world=<invalid> world_addr=none', 1, true)
-    and mismatchLog:find("requested=2 active=1 players=6 patrol_points=2 same_world=0", 1, true),
+    and mismatchLog:find("requested=2 active=1 players=7 patrol_points=2 same_world=0", 1, true),
     "equal world names must not allow points with a different native address")
 
 local wrapped = boot()
-local _, wrappedPrimary = wrapped.round(6)
+local _, wrappedPrimary = wrapped.round(7)
 local sameAddress = wrapped.point(1000)
 sameAddress.GetWorld = function()
     return wrapped.object({ GetAddress = wrapped.world.GetAddress })
@@ -295,17 +295,17 @@ end
 wrapped.world.points = { sameAddress }
 wrapped.emit("SetHasArrived_Int", wrappedPrimary)
 wrapped.drain()
-assert(wrapped.log[#wrapped.log]:find("requested=2 active=2 players=6", 1, true),
+assert(wrapped.log[#wrapped.log]:find("requested=2 active=2 players=7", 1, true),
     "a distinct wrapper for the same native world must allow the extra spawn")
 
 local noWorld = boot()
-local _, noWorldPrimary = noWorld.round(6)
+local _, noWorldPrimary = noWorld.round(7)
 local noWorldPoint = noWorld.point(1000)
 noWorldPrimary.GetWorld, noWorldPoint.GetWorld = function() return nil end, function() return nil end
 noWorld.world.points = { noWorldPoint }
 noWorld.emit("SetHasArrived_Int", noWorldPrimary)
 noWorld.drain()
-assert(noWorld.log[#noWorld.log]:find("requested=2 active=1 players=6 patrol_points=1 same_world=0", 1, true),
+assert(noWorld.log[#noWorld.log]:find("requested=2 active=1 players=7 patrol_points=1 same_world=0", 1, true),
     "missing worlds must not match each other")
 
 local disabled = boot("return { PlayerTiers = { [6] = 1 } }")
